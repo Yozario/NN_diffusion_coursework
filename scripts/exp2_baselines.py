@@ -1,7 +1,7 @@
 r"""Эксперимент 2, дополнение: сравнение сети с простыми методами шумоподавления.
 
 PSNR восстановления сам по себе не говорит, хорошо ли работает сеть. Поэтому на тех же картинках
-и с тем же шумом, что в эксперименте 2, восстановление сетью за один шаг сравнивается с двумя
+и с тем же шумом, что в эксперименте 2, полный обратный процесс сравнивается с двумя
 способами, которые ничего не знают о том, как устроены картинки:
 
   * обращение масштаба: x_t / sqrt(ᾱ_t) — сигнал возвращается к исходной амплитуде, шум остаётся;
@@ -15,43 +15,47 @@ PSNR восстановления сам по себе не говорит, хо
 Результаты (пути из configs/default.yaml):
   results/exp2_baselines.csv          — PSNR и SSIM всех способов по шагам t, выбранная σ
   results/exp2_baselines_summary.json — выигрыш сети над размытием по шагам t
-  figures/exp2_baselines.png          — PSNR способов и выигрыш сети по шагам t
-  figures/exp2_baselines_grid.png     — примеры: x_t, лучшее размытие, сеть
+  figures/exp2_baselines.png          — PSNR, SSIM и разность PSNR по шагам t
+  figures/exp2_baselines_grid.png     — примеры: x_t и три метода
 
-Запуск из корня репозитория (несколько минут; видеокарта не обязательна, нужны веса):
+Запуск из корня репозитория (нужны веса):
     python -m scripts.exp2_baselines
+    python -m scripts.exp2_reconstruction --with-baselines  # общий проход для всего эксперимента
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torchvision.transforms.functional as TF
 
-from scripts.exp2_reconstruction import autocast, fixed_noise, pick_distinct_classes, write_csv
+from scripts.exp2_reconstruction import (
+    Examples, ImagesByStep, Metrics, fixed_noise, measure_images, pick_distinct_classes,
+    reconstruction_images, write_csv,
+)
 from src.data import CIFAR10_CLASSES_RU, fixed_examples, load_cifar10_from_config, to_unit_range
 from src.diffusion import GaussianDiffusion
-from src.metrics import mean_ci, psnr, ssim
+from src.metrics import mean_ci, psnr
 from src.plotting import COLORS, REFERENCE, apply_style, save_figure, show_image_grid
 from src.training import amp_dtype_for, load_ema_model
 from src.unet import UNet
 from src.utils import ensure_dir, get_device, get_logger, load_config, resolve_path, save_json, set_seed
 
 METHODS = {
-    "rescale": r"деление на $\sqrt{\bar\alpha_t}$",
-    "blur": "то же + лучшее размытие",
-    "network": "сеть, за 1 шаг",
+    "rescale": "Масштабирование",
+    "blur": "Масштабирование + гауссово размытие",
+    "full": "Полный обратный процесс",
 }
 STYLE = {
     "rescale": dict(color=REFERENCE, linestyle="--", marker="o"),
     "blur": dict(color=COLORS["aqua"], linestyle="-", marker="^"),
-    "network": dict(color=COLORS["blue"], linestyle="-", marker="o"),
-    "full": dict(color=COLORS["orange"], linestyle=":", marker="s"),
+    "full": dict(color=COLORS["orange"], linestyle="-", marker="s"),
 }
 
 
@@ -65,92 +69,106 @@ def blur(x: torch.Tensor, sigma: float) -> torch.Tensor:
     return TF.gaussian_blur(x, kernel_size=2 * int(np.ceil(3 * sigma)) + 1, sigma=sigma)
 
 
-def tune_sigma(diffusion, x0, t, sigmas, seed) -> float:
-    """σ размытия с наибольшим средним PSNR на картинках для подбора (не тех, на которых идёт сравнение)."""
+def tune_sigma(diffusion: GaussianDiffusion, x0: torch.Tensor, t: int, sigmas: list[float], seed: int) -> float:
+    """Выбирает σ с наибольшим средним PSNR на отдельной валидационной выборке."""
     x_t = diffusion.q_sample(x0, t, noise=fixed_noise(x0.shape, seed + 6000 + t, x0.device))
     base, ref = rescale(diffusion, x_t, t), to_unit_range(x0)
     scores = [psnr(to_unit_range(blur(base, s)), ref).mean().item() for s in sigmas]
     return float(sigmas[int(np.argmax(scores))])
 
 
-@torch.no_grad()
-def compare(diffusion, model, x0, x_tune, timesteps, sigmas, batch_size, seed, amp_dtype, keep, logger):
-    """Для каждого t: PSNR и SSIM трёх способов, σ размытия, примеры для картинок ``keep``."""
-    ref = to_unit_range(x0)
-    metrics, examples, chosen = {}, {}, {}
-    for t in timesteps:
+def add_baselines(
+    images_by_step: ImagesByStep, diffusion: GaussianDiffusion, x_tune: torch.Tensor,
+    sigmas: list[float], seed: int, chosen: dict[int, float],
+) -> Iterator[tuple[int, dict[str, torch.Tensor]]]:
+    """Применяет простые методы к той же тестовой x_t и записывает выбранную на val силу размытия."""
+    for t, images in images_by_step:
         sigma = tune_sigma(diffusion, x_tune, t, sigmas, seed)
-        # Тот же шум, что в эксперименте 2 (scripts/exp2_reconstruction.py, часть Б).
-        x_t = diffusion.q_sample(x0, t, noise=fixed_noise(x0.shape, seed + 1000 + t, x0.device))
-        network = []
-        for i in range(0, x0.shape[0], batch_size):
-            with autocast(x0.device, amp_dtype):
-                eps = model(x_t[i:i + batch_size], t)
-            network.append(diffusion.predict_x0(x_t[i:i + batch_size], t, eps.float()).clamp(-1, 1))
-        base = rescale(diffusion, x_t, t)
-        images = {"rescale": base, "blur": blur(base, sigma), "network": torch.cat(network)}
-        metrics[t] = {name: (psnr(to_unit_range(img), ref).cpu(), ssim(to_unit_range(img), ref).cpu())
-                      for name, img in images.items()}
-        examples[t] = {"noisy": x_t[keep].cpu(), **{name: img[keep].cpu() for name, img in images.items()}}
+        base = rescale(diffusion, images["noisy"], t)
         chosen[t] = sigma
-        gain = metrics[t]["network"][0] - metrics[t]["blur"][0]
-        logger.info("  t=%4d: σ=%.2f | PSNR: деление %.2f, размытие %.2f, сеть %.2f дБ | выигрыш сети %.2f дБ",
-                    t, sigma, metrics[t]["rescale"][0].mean(), metrics[t]["blur"][0].mean(),
-                    metrics[t]["network"][0].mean(), gain.mean())
-    return metrics, examples, chosen
+        yield t, {**images, "rescale": base, "blur": blur(base, sigma)}
 
 
-def read_full_process(path: Path) -> dict[int, float]:
-    """PSNR полного обратного процесса из результатов эксперимента 2 (для того же графика), если они есть."""
-    if not path.exists():
-        return {}
-    with open(path, encoding="utf-8") as f:
-        return {int(r["t"]): float(r["psnr"]) for r in csv.DictReader(f) if r["method"] == "full"}
-
-
-def plot_comparison(rows, gains, full_psnr, path: Path) -> None:
-    fig, (ax_p, ax_g) = plt.subplots(1, 2, figsize=(11, 4))
+def plot_comparison(rows: list[dict[str, Any]], gains: list[dict[str, Any]], path: Path) -> None:
+    """Показывает PSNR и SSIM методов, а также парную разность PSNR с доверительным интервалом."""
+    fig, (ax_p, ax_s, ax_g) = plt.subplots(1, 3, figsize=(15, 4.7))
+    fig.subplots_adjust(bottom=0.28, top=0.82, wspace=0.30)
     for name, label in METHODS.items():
         sel = [r for r in rows if r["method"] == name]
         t = np.array([r["t"] for r in sel])
-        y, ci = np.array([r["psnr"] for r in sel]), np.array([r["psnr_ci"] for r in sel])
-        ax_p.fill_between(t, y - ci, y + ci, color=STYLE[name]["color"], alpha=0.15, linewidth=0)
-        ax_p.plot(t, y, label=label, markersize=4, **STYLE[name])
-    if full_psnr:
-        t_full = sorted(full_psnr)
-        ax_p.plot(t_full, [full_psnr[t] for t in t_full], label="сеть, полный процесс (эксп. 2)", markersize=4,
-                  **STYLE["full"])
-    ax_p.set(title="(а) PSNR относительно исходной картинки", xlabel="Шаг зашумления t", ylabel="PSNR, дБ",
-             xlim=(0, 1020))
-    ax_p.legend(loc="upper right")
+        for ax, key in [(ax_p, "psnr"), (ax_s, "ssim")]:
+            y = np.array([r[key] for r in sel])
+            ci = np.array([r[key + "_ci"] for r in sel])
+            ax.fill_between(t, y - ci, y + ci, color=STYLE[name]["color"], alpha=0.23, linewidth=0)
+            ax.plot(t, y, label=label, markersize=4, **STYLE[name])
+    ax_p.set(title="(а) PSNR относительно оригинала", ylabel="PSNR, дБ")
+    ax_s.set(title="(б) SSIM относительно оригинала", ylabel="SSIM")
 
     t = np.array([g["t"] for g in gains])
     y, ci = np.array([g["gain_db"] for g in gains]), np.array([g["gain_ci"] for g in gains])
-    ax_g.bar(t, y, width=40, color=COLORS["blue"], alpha=0.85)
-    ax_g.errorbar(t, y, yerr=ci, fmt="none", ecolor="#3d3d3a", capsize=3, linewidth=1)
+    ax_g.errorbar(t, y, yerr=ci, fmt="s-", color=COLORS["orange"], ecolor="#3d3d3a", capsize=3, markersize=4)
     ax_g.axhline(0, color=REFERENCE, linewidth=1)
-    for ti, yi in zip(t, y):
-        ax_g.annotate(f"{yi:.1f}", (ti, max(yi, 0)), xytext=(0, 4), textcoords="offset points", ha="center",
-                      fontsize=9)
-    ax_g.set(title="(б) Выигрыш сети над лучшим размытием", xlabel="Шаг зашумления t",
-             ylabel="Разность PSNR, дБ (95% ДИ)", xlim=(0, 1050))
-    fig.suptitle("Сеть против простых методов шумоподавления на тех же картинках и шуме", fontweight="bold", y=1.03)
+    ax_g.set(title="(в) Полный процесс минус лучшее размытие", ylabel="Разность PSNR, дБ")
+    for ax in (ax_p, ax_s, ax_g):
+        ax.set(xlabel="Шаг зашумления t", xlim=(0, max(t) * 1.02))
+    handles, labels = ax_p.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.5, 0.095), ncols=3, fontsize=12)
+    fig.text(0.5, 0.065, "Полупрозрачные полосы и отрезки погрешности показывают 95%-е доверительные интервалы.",
+             ha="center", fontsize=10)
+    fig.suptitle("Полный обратный процесс и простые методы шумоподавления", fontweight="bold", y=0.98)
     save_figure(fig, path)
 
 
-def plot_examples(x0_keep, labels_keep, examples, chosen, grid_timesteps, path: Path) -> None:
-    columns, col_labels = [x0_keep], ["оригинал"]
+def plot_examples(
+    x0_keep: torch.Tensor, labels_keep: torch.Tensor, examples: Examples, chosen: dict[int, float],
+    grid_timesteps: list[int], path: Path,
+) -> None:
+    """Показывает исходную картинку и три метода, применённые к каждой зашумлённой картинке."""
+    columns, col_labels = [x0_keep], ["Оригинал\nt = 0"]
     for t in grid_timesteps:
-        for name, short in [("noisy", "$x_t$"), ("blur", f"размытие\nσ = {chosen[t]:g}"), ("network", "сеть")]:
+        for name, short in [
+            ("noisy", "Зашумление"), ("rescale", "Деление на\n" + r"$\sqrt{\bar\alpha_t}$"),
+            ("blur", f"Размытие\nσ = {chosen[t]:g}"), ("full", "Обратный\nпроцесс"),
+        ]:
             columns.append(examples[t][name])
-            col_labels.append(f"t = {t}\n{short}")
+            col_labels.append(f"{short}\nt = {t}")
     fig = show_image_grid(torch.stack(columns, dim=1), row_labels=[CIFAR10_CLASSES_RU[int(c)] for c in labels_keep],
-                          col_labels=col_labels, title="Лучшее размытие и сеть за один шаг из одной и той же $x_t$",
-                          cell_size=0.9)
+                          col_labels=col_labels,
+                          title="Три метода шумоподавления для одной и той же зашумлённой картинки",
+                          cell_size=1.18)
     save_figure(fig, path)
+
+
+def save_comparison(
+    metrics: Metrics, examples: Examples, chosen: dict[int, float], x0_keep: torch.Tensor,
+    labels_keep: torch.Tensor, tune_images: int, grid_timesteps: list[int], results_dir: Path, figures_dir: Path,
+) -> None:
+    """Сохраняет сводку из покартинных метрик и рисунки сравнения."""
+    rows, gains = [], []
+    for t, by_method in metrics.items():
+        for name in METHODS:
+            p, s = by_method[name]
+            p_mean, p_ci = mean_ci(p)
+            s_mean, s_ci = mean_ci(s)
+            rows.append({"t": t, "method": name, "blur_sigma": chosen[t] if name == "blur" else "",
+                         "psnr": p_mean, "psnr_ci": p_ci, "ssim": s_mean, "ssim_ci": s_ci, "n": p.numel()})
+        # Вычитание выполняется по картинкам: шум и оригинал в каждой паре общие.
+        gain, gain_ci = mean_ci(by_method["full"][0] - by_method["blur"][0])
+        # PSNR логарифмический, поэтому эта формула даёт геометрическое среднее отношений MSE.
+        gains.append({"t": t, "blur_sigma": chosen[t], "gain_db": gain, "gain_ci": gain_ci,
+                      "mse_ratio": 10 ** (gain / 10)})
+    write_csv(rows, results_dir / "exp2_baselines.csv")
+    save_json({"n_images": rows[0]["n"], "tune_images": tune_images,
+               "gain_over_best_blur": {str(g["t"]): {"blur_sigma": g["blur_sigma"], "gain_db": round(g["gain_db"], 3),
+                                                     "gain_ci": round(g["gain_ci"], 3),
+                                                     "mse_ratio": round(g["mse_ratio"], 2)} for g in gains}},
+              results_dir / "exp2_baselines_summary.json")
+    plot_comparison(rows, gains, figures_dir / "exp2_baselines.png")
+    plot_examples(x0_keep, labels_keep, examples, chosen, grid_timesteps, figures_dir / "exp2_baselines_grid.png")
 
 
 def main() -> None:
+    """Запускает сравнение с простыми методами из общего конфига."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", default="configs/default.yaml", help="путь к конфигу")
     parser.add_argument("--checkpoint", default=None, help="веса модели вместо experiment2.checkpoint")
@@ -186,29 +204,14 @@ def main() -> None:
 
     logger.info("Сравнение на %d тестовых картинках, σ подбирается на %d картинках из val; устройство: %s",
                 x0.shape[0], x_tune.shape[0], device)
-    metrics, examples, chosen = compare(diffusion, model, x0, x_tune, ecfg["timesteps"], ecfg["blur_sigmas"],
-                                        ecfg["batch_size"], seed, amp_dtype, keep, logger)
-
-    rows, gains = [], []
-    for t, by_method in metrics.items():
-        for name, (p, s) in by_method.items():
-            p_mean, p_ci = mean_ci(p)
-            s_mean, s_ci = mean_ci(s)
-            rows.append({"t": t, "method": name, "blur_sigma": chosen[t] if name == "blur" else "",
-                         "psnr": p_mean, "psnr_ci": p_ci, "ssim": s_mean, "ssim_ci": s_ci, "n": p.numel()})
-        gain, gain_ci = mean_ci(by_method["network"][0] - by_method["blur"][0])
-        gains.append({"t": t, "blur_sigma": chosen[t], "gain_db": gain, "gain_ci": gain_ci,
-                      "mse_ratio": 10 ** (gain / 10)})
-    write_csv(rows, results_dir / "exp2_baselines.csv")
-    save_json({"n_images": int(x0.shape[0]), "tune_images": int(x_tune.shape[0]),
-               "gain_over_best_blur": {str(g["t"]): {"blur_sigma": g["blur_sigma"], "gain_db": round(g["gain_db"], 3),
-                                                     "gain_ci": round(g["gain_ci"], 3),
-                                                     "mse_ratio": round(g["mse_ratio"], 2)} for g in gains}},
-              results_dir / "exp2_baselines_summary.json")
-    plot_comparison(rows, gains, read_full_process(results_dir / "exp2_reconstruction.csv"),
-                    figures_dir / "exp2_baselines.png")
-    plot_examples(x0[keep].cpu(), labels[keep], examples, chosen, ecfg["baseline_grid_timesteps"],
-                  figures_dir / "exp2_baselines_grid.png")
+    images_by_step = reconstruction_images(diffusion, model, x0, ecfg["timesteps"], ecfg["batch_size"], seed,
+                                           amp_dtype, cfg["sampling"], logger)
+    chosen: dict[int, float] = {}
+    metrics, examples = measure_images(
+        add_baselines(images_by_step, diffusion, x_tune, ecfg["blur_sigmas"], seed, chosen), x0, keep, logger,
+    )
+    save_comparison(metrics, examples, chosen, x0[keep].cpu(), labels[keep], len(x_tune),
+                    ecfg["baseline_grid_timesteps"], results_dir, figures_dir)
     logger.info("Готово. Рисунки: %s, таблицы: %s", figures_dir, results_dir)
 
 

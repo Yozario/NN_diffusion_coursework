@@ -5,162 +5,162 @@
     "50": {
       "noisy": {
         "psnr": 21.623,
-        "ssim": 0.7
-      },
-      "one_step": {
-        "psnr": 30.341,
-        "ssim": 0.9399
+        "psnr_ci": 0.024,
+        "ssim": 0.7,
+        "ssim_ci": 0.009
       },
       "full": {
         "psnr": 27.398,
-        "ssim": 0.8903
+        "psnr_ci": 0.126,
+        "ssim": 0.8903,
+        "ssim_ci": 0.004
       }
     },
     "100": {
       "noisy": {
         "psnr": 16.324,
-        "ssim": 0.4643
-      },
-      "one_step": {
-        "psnr": 26.706,
-        "ssim": 0.8734
+        "psnr_ci": 0.024,
+        "ssim": 0.4643,
+        "ssim_ci": 0.0097
       },
       "full": {
         "psnr": 23.767,
-        "ssim": 0.7853
+        "psnr_ci": 0.13,
+        "ssim": 0.7853,
+        "ssim_ci": 0.0069
       }
     },
     "200": {
       "noisy": {
         "psnr": 11.574,
-        "ssim": 0.2289
-      },
-      "one_step": {
-        "psnr": 22.991,
-        "ssim": 0.7437
+        "psnr_ci": 0.011,
+        "ssim": 0.2289,
+        "ssim_ci": 0.0067
       },
       "full": {
         "psnr": 20.071,
-        "ssim": 0.6057
+        "psnr_ci": 0.126,
+        "ssim": 0.6057,
+        "ssim_ci": 0.01
       }
     },
     "300": {
       "noisy": {
         "psnr": 9.483,
-        "ssim": 0.1287
-      },
-      "one_step": {
-        "psnr": 20.539,
-        "ssim": 0.6114
+        "psnr_ci": 0.02,
+        "ssim": 0.1287,
+        "ssim_ci": 0.0041
       },
       "full": {
         "psnr": 17.726,
-        "ssim": 0.4547
+        "psnr_ci": 0.132,
+        "ssim": 0.4547,
+        "ssim_ci": 0.0106
       }
     },
     "500": {
       "noisy": {
         "psnr": 7.856,
-        "ssim": 0.047
-      },
-      "one_step": {
-        "psnr": 16.785,
-        "ssim": 0.3523
+        "psnr_ci": 0.044,
+        "ssim": 0.047,
+        "ssim_ci": 0.0017
       },
       "full": {
         "psnr": 13.86,
-        "ssim": 0.2027
+        "psnr_ci": 0.126,
+        "ssim": 0.2027,
+        "ssim_ci": 0.009
       }
     },
     "700": {
       "noisy": {
         "psnr": 7.365,
-        "ssim": 0.018
-      },
-      "one_step": {
-        "psnr": 13.747,
-        "ssim": 0.1544
+        "psnr_ci": 0.054,
+        "ssim": 0.018,
+        "ssim_ci": 0.0011
       },
       "full": {
         "psnr": 10.805,
-        "ssim": 0.0733
+        "psnr_ci": 0.148,
+        "ssim": 0.0733,
+        "ssim_ci": 0.0067
       }
     },
     "1000": {
       "noisy": {
         "psnr": 7.214,
-        "ssim": 0.0077
-      },
-      "one_step": {
-        "psnr": 7.498,
-        "ssim": 0.0111
+        "psnr_ci": 0.058,
+        "ssim": 0.0077,
+        "ssim_ci": 0.001
       },
       "full": {
         "psnr": 9.536,
-        "ssim": 0.0486
+        "psnr_ci": 0.178,
+        "ssim": 0.0486,
+        "ssim_ci": 0.0059
       }
     }
   },
   "noise_error": {
     "1": {
       "mse_eps": 0.59596,
-      "mse_x0": 6e-05
+      "mse_eps_ci": 0.00514
     },
     "5": {
       "mse_eps": 0.40205,
-      "mse_x0": 0.00028
+      "mse_eps_ci": 0.00445
     },
     "10": {
       "mse_eps": 0.31259,
-      "mse_x0": 0.00059
+      "mse_eps_ci": 0.00382
     },
     "25": {
       "mse_eps": 0.20103,
-      "mse_x0": 0.00171
+      "mse_eps_ci": 0.00272
     },
     "50": {
       "mse_eps": 0.13185,
-      "mse_x0": 0.00394
+      "mse_eps_ci": 0.00189
     },
     "100": {
       "mse_eps": 0.07936,
-      "mse_x0": 0.00911
+      "mse_eps_ci": 0.00116
     },
     "200": {
       "mse_eps": 0.04149,
-      "mse_x0": 0.02146
+      "mse_eps_ci": 0.00061
     },
     "300": {
       "mse_eps": 0.02447,
-      "mse_x0": 0.03725
+      "mse_eps_ci": 0.00037
     },
     "400": {
       "mse_eps": 0.01432,
-      "mse_x0": 0.05907
+      "mse_eps_ci": 0.00022
     },
     "500": {
       "mse_eps": 0.00761,
-      "mse_x0": 0.08921
+      "mse_eps_ci": 0.00013
     },
     "600": {
       "mse_eps": 0.00349,
-      "mse_x0": 0.13133
+      "mse_eps_ci": 6e-05
     },
     "700": {
       "mse_eps": 0.0013,
-      "mse_x0": 0.18464
+      "mse_eps_ci": 2e-05
     },
     "800": {
       "mse_eps": 0.00038,
-      "mse_x0": 0.24802
+      "mse_eps_ci": 1e-05
     },
     "900": {
       "mse_eps": 0.00011,
-      "mse_x0": 0.39566
+      "mse_eps_ci": 0.0
     },
     "1000": {
       "mse_eps": 5e-05,
-      "mse_x0": 1.32777
+      "mse_eps_ci": 0.0
     }
   }
 }
