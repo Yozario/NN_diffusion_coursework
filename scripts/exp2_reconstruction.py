@@ -2,19 +2,15 @@ r"""Эксперимент 2. Восстановление картинок по
 
 Обученная модель (EMA-веса) проверяется на тестовых картинках CIFAR-10. Три части:
 
-  А. Ошибка предсказания шума по шагам t: MSE(ε, ε_θ(x_t, t)) и соответствующая ей ошибка
-     оценки исходной картинки x̂_0 = (x_t − sqrt(1 − ᾱ_t)·ε_θ) / sqrt(ᾱ_t). Показывает, на каких
-     шагах сети труднее всего.
-  Б. Восстановление: x_0 → x_t по замкнутой формуле → обратно двумя способами:
-       * за один шаг — оценка x̂_0 по одному вызову сети;
-       * полным обратным процессом — t шагов генерации, начиная с той же x_t.
+  А. Ошибка предсказания шума по шагам t: MSE(ε, ε_θ(x_t, t)).
+  Б. Восстановление: x_0 → x_t по замкнутой формуле → полный обратный процесс за t шагов.
      Для каждого t считаются PSNR и SSIM относительно x_0 (среднее и 95%-й доверительный интервал).
      Для сравнения те же метрики считаются для самой зашумлённой x_t — это деградация картинки.
-  В. Примеры: сетка «оригинал → x_t → восстановления» и несколько восстановлений одной
+  В. Примеры: сетка «оригинал → x_t → восстановление» и несколько восстановлений одной
      и той же x_t с разным шумом обратного процесса.
 
 Результаты (пути из configs/default.yaml):
-  results/exp2_noise_error.csv            — ошибка предсказания шума и x̂_0 по шагам t
+  results/exp2_noise_error.csv            — ошибка предсказания шума по шагам t
   results/exp2_reconstruction.csv         — PSNR и SSIM по шагам t и способам восстановления
   results/exp2_summary.json               — ключевые числа для отчёта
   figures/exp2_noise_error.png            — графики части А
@@ -24,6 +20,7 @@ r"""Эксперимент 2. Восстановление картинок по
 
 Запуск из корня репозитория (~30 мин на RTX 3050 Laptop; нужны веса checkpoints/ema_final.pt):
     python -m scripts.exp2_reconstruction
+    python -m scripts.exp2_reconstruction --with-baselines
     python -m scripts.exp2_reconstruction --checkpoint checkpoints/ema_step050000.pt
 """
 
@@ -32,6 +29,9 @@ from __future__ import annotations
 import argparse
 import csv
 import time
+from collections.abc import Iterable, Iterator
+from contextlib import AbstractContextManager
+from logging import Logger
 from pathlib import Path
 from typing import Any
 
@@ -45,21 +45,25 @@ from src.metrics import mean_ci, psnr, ssim
 from src.plotting import COLORS, REFERENCE, apply_style, save_figure, show_image_grid
 from src.training import amp_dtype_for, load_ema_model
 from src.unet import UNet
-from src.utils import ensure_dir, get_device, get_logger, load_config, make_generator, resolve_path, save_json, set_seed
+from src.utils import (
+    ensure_dir, get_device, get_logger, load_config, make_generator, resolve_path, save_json, set_seed,
+)
+
+ImagesByStep = Iterable[tuple[int, dict[str, torch.Tensor]]]
+Metrics = dict[int, dict[str, tuple[torch.Tensor, torch.Tensor]]]
+Examples = dict[int, dict[str, torch.Tensor]]
 
 METHODS = {
-    "noisy": "зашумлённая $x_t$",
-    "one_step": "восстановление за 1 шаг",
-    "full": "полный обратный процесс",
+    "noisy": "Зашумлённая картинка $x_t$",
+    "full": "Полный обратный процесс",
 }
 METHOD_STYLE = {
     "noisy": dict(color=REFERENCE, linestyle="--", marker="o"),
-    "one_step": dict(color=COLORS["blue"], linestyle="-", marker="o"),
     "full": dict(color=COLORS["orange"], linestyle="-", marker="s"),
 }
 
 
-def autocast(device: torch.device, dtype: torch.dtype | None):
+def autocast(device: torch.device, dtype: torch.dtype | None) -> AbstractContextManager:
     """Контекст смешанной точности; при ``dtype=None`` ничего не меняет."""
     return torch.autocast(device.type, dtype=dtype or torch.float32, enabled=dtype is not None)
 
@@ -70,6 +74,7 @@ def fixed_noise(shape: torch.Size, seed: int, device: torch.device) -> torch.Ten
 
 
 def write_csv(rows: list[dict[str, Any]], path: Path) -> None:
+    """Записывает строки с общим набором столбцов в CSV."""
     with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
@@ -92,91 +97,93 @@ def pick_distinct_classes(labels: torch.Tensor, n: int) -> list[int]:
 # Часть А. Ошибка предсказания шума
 # --------------------------------------------------------------------------- #
 @torch.no_grad()
-def noise_error(diffusion, model, x0, timesteps, batch_size, seed, amp_dtype) -> list[dict]:
-    """Для каждого t: средняя по картинкам MSE предсказанного шума и MSE оценки x̂_0 (без обрезки).
-
-    Ошибки связаны точно: MSE(x̂_0) = (1 − ᾱ_t) / ᾱ_t · MSE(ε) — при больших t маленькая ошибка
-    в шуме превращается в большую ошибку в картинке.
-    """
+def noise_error(
+    diffusion: GaussianDiffusion, model: torch.nn.Module, x0: torch.Tensor, timesteps: list[int],
+    batch_size: int, seed: int, amp_dtype: torch.dtype | None,
+) -> list[dict[str, Any]]:
+    """Для каждого t усредняет MSE(ε, ε_θ) по картинкам и оценивает 95%-й доверительный интервал."""
     rows = []
     for t in timesteps:
         noise = fixed_noise(x0.shape, seed + t, x0.device)
-        err_eps, err_x0 = [], []
+        err_eps = []
         for i in range(0, x0.shape[0], batch_size):
             x0_b, noise_b = x0[i:i + batch_size], noise[i:i + batch_size]
             x_t = diffusion.q_sample(x0_b, t, noise=noise_b)
             with autocast(x0.device, amp_dtype):
                 eps = model(x_t, t)
-            eps = eps.float()
-            x0_pred = diffusion.predict_x0(x_t, t, eps)
-            err_eps.append((eps - noise_b).pow(2).flatten(1).mean(1))
-            err_x0.append((x0_pred - x0_b).pow(2).flatten(1).mean(1))
+            err_eps.append((eps.float() - noise_b).pow(2).flatten(1).mean(1))
         eps_mean, eps_ci = mean_ci(torch.cat(err_eps))
-        x0_mean, x0_ci = mean_ci(torch.cat(err_x0))
         rows.append({"t": t, "alpha_bar": diffusion.alphas_cumprod[t].item(),
-                     "mse_eps": eps_mean, "mse_eps_ci": eps_ci, "mse_x0": x0_mean, "mse_x0_ci": x0_ci})
+                     "mse_eps": eps_mean, "mse_eps_ci": eps_ci})
     return rows
 
 
-def plot_noise_error(rows: list[dict], path: Path) -> None:
+def plot_noise_error(rows: list[dict[str, Any]], path: Path) -> None:
+    """Показывает среднюю ошибку предсказания шума и доверительный интервал."""
     t = np.array([r["t"] for r in rows])
-    fig, (ax_e, ax_x) = plt.subplots(1, 2, figsize=(11, 3.9))
-    for ax, key, title, ylabel in [
-        (ax_e, "mse_eps", "(а) Ошибка предсказания шума", r"MSE$(\varepsilon,\ \varepsilon_\theta)$"),
-        (ax_x, "mse_x0", r"(б) Ошибка оценки картинки $\hat x_0$ за 1 шаг", r"MSE$(x_0,\ \hat x_0)$"),
-    ]:
-        y = np.array([r[key] for r in rows])
-        ci = np.array([r[key + "_ci"] for r in rows])
-        ax.fill_between(t, np.maximum(y - ci, 1e-12), y + ci, color=COLORS["blue"], alpha=0.18, linewidth=0)
-        ax.plot(t, y, "o-", color=COLORS["blue"], markersize=4)
-        ax.set_yscale("log")
-        ax.set(title=title, xlabel="Шаг t", ylabel=ylabel + ", логарифмическая шкала", xlim=(0, 1010))
-    fig.suptitle("Где сети труднее: ошибка на тестовых картинках по шагам t (95% ДИ — полоса)",
-                 fontweight="bold", y=1.03)
+    y = np.array([r["mse_eps"] for r in rows])
+    ci = np.array([r["mse_eps_ci"] for r in rows])
+    fig, ax = plt.subplots(figsize=(8, 4), layout="constrained")
+    ax.fill_between(t, np.maximum(y - ci, 1e-12), y + ci, color=COLORS["blue"], alpha=0.18, linewidth=0,
+                    label="95%-й доверительный интервал")
+    ax.plot(t, y, "o-", color=COLORS["blue"], markersize=4)
+    ax.set_yscale("log")
+    ax.set(title="Ошибка предсказания шума на тестовых картинках", xlabel="Шаг зашумления t",
+           ylabel=r"MSE$(\varepsilon,\ \varepsilon_\theta)$, лог. шкала",
+           xlim=(0, max(t) * 1.02))
+    ax.legend()
     save_figure(fig, path)
 
 
 # --------------------------------------------------------------------------- #
 # Часть Б. Восстановление
 # --------------------------------------------------------------------------- #
-@torch.no_grad()
-def reconstruction(diffusion, model, x0, timesteps, batch_size, seed, amp_dtype, sampling, keep, logger):
-    """PSNR и SSIM для трёх вариантов на каждом шаге t, плюс сохранённые примеры для картинок ``keep``.
-
-    Оба способа восстановления стартуют с одной и той же x_t.
-    """
-    ref = to_unit_range(x0)
-    metrics: dict[int, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
-    examples: dict[int, dict[str, torch.Tensor]] = {}
+def reconstruction_images(
+    diffusion: GaussianDiffusion, model: torch.nn.Module, x0: torch.Tensor, timesteps: list[int],
+    batch_size: int, seed: int, amp_dtype: torch.dtype | None, sampling: dict[str, Any], logger: Logger,
+) -> Iterator[tuple[int, dict[str, torch.Tensor]]]:
+    """Возвращает одну общую x_t и её полное восстановление для каждого шага зашумления."""
     for t in timesteps:
         started = time.perf_counter()
         x_t_all = diffusion.q_sample(x0, t, noise=fixed_noise(x0.shape, seed + 1000 + t, x0.device))
         gen = make_generator(seed + 2000 + t, x0.device)
-        one_step, full = [], []
+        full = []
         for i in range(0, x0.shape[0], batch_size):
             x_t = x_t_all[i:i + batch_size]
-            with autocast(x0.device, amp_dtype):
-                eps = model(x_t, t)
-            one_step.append(diffusion.predict_x0(x_t, t, eps.float()).clamp(-1, 1))
             full.append(diffusion.p_sample_loop(model, x_start=x_t, t_start=t, generator=gen,
                                                 variance=sampling["variance"], clip_x0=sampling["clip_x0"],
                                                 autocast_dtype=amp_dtype).images)
-        images = {"noisy": x_t_all, "one_step": torch.cat(one_step), "full": torch.cat(full)}
+        logger.info("  t=%4d: полный обратный процесс завершён (%.0f с)", t, time.perf_counter() - started)
+        yield t, {"noisy": x_t_all, "full": torch.cat(full)}
+
+
+@torch.no_grad()
+def measure_images(
+    images_by_step: ImagesByStep, x0: torch.Tensor, keep: list[int], logger: Logger,
+) -> tuple[Metrics, Examples]:
+    """Считает метрики каждой картинки относительно оригинала и сохраняет примеры для сеток."""
+    ref = to_unit_range(x0)
+    metrics: Metrics = {}
+    examples: Examples = {}
+    for t, images in images_by_step:
         metrics[t] = {}
         for name, img in images.items():
             unit = to_unit_range(img)
             metrics[t][name] = (psnr(unit, ref).cpu(), ssim(unit, ref).cpu())
         examples[t] = {name: img[keep].cpu() for name, img in images.items()}
-        logger.info("  t=%4d: PSNR за 1 шаг %.2f дБ, процессом %.2f дБ, x_t %.2f дБ (%.0f с)", t,
-                    metrics[t]["one_step"][0].mean(), metrics[t]["full"][0].mean(),
-                    metrics[t]["noisy"][0].mean(), time.perf_counter() - started)
+        logger.info("  t=%4d: PSNR, дБ | %s", t, " | ".join(
+            f"{name}: {p.mean():.2f}" for name, (p, _) in metrics[t].items()
+        ))
     return metrics, examples
 
 
-def reconstruction_rows(metrics, diffusion) -> list[dict]:
+def reconstruction_rows(metrics: Metrics, diffusion: GaussianDiffusion) -> list[dict[str, Any]]:
+    """Сводит покартинные метрики зашумления и восстановления к среднему и полуширине 95%-го ДИ."""
     rows = []
     for t, by_method in metrics.items():
         for name, (p, s) in by_method.items():
+            if name not in METHODS:
+                continue
             p_mean, p_ci = mean_ci(p)
             s_mean, s_ci = mean_ci(s)
             rows.append({"t": t, "alpha_bar": diffusion.alphas_cumprod[t].item(), "method": name,
@@ -184,8 +191,10 @@ def reconstruction_rows(metrics, diffusion) -> list[dict]:
     return rows
 
 
-def plot_psnr_ssim(rows: list[dict], path: Path) -> None:
-    fig, (ax_p, ax_s) = plt.subplots(1, 2, figsize=(11, 4))
+def plot_psnr_ssim(rows: list[dict[str, Any]], path: Path) -> None:
+    """Рисует PSNR и SSIM с общей легендой и полосами 95%-х доверительных интервалов."""
+    fig, (ax_p, ax_s) = plt.subplots(1, 2, figsize=(11, 4.5))
+    fig.subplots_adjust(bottom=0.13, top=0.70, wspace=0.26)
     for name, label in METHODS.items():
         sel = [r for r in rows if r["method"] == name]
         t = np.array([r["t"] for r in sel])
@@ -193,49 +202,54 @@ def plot_psnr_ssim(rows: list[dict], path: Path) -> None:
         for ax, key in [(ax_p, "psnr"), (ax_s, "ssim")]:
             y = np.array([r[key] for r in sel])
             ci = np.array([r[key + "_ci"] for r in sel])
-            ax.fill_between(t, y - ci, y + ci, color=style["color"], alpha=0.15, linewidth=0)
+            ax.fill_between(t, y - ci, y + ci, color=style["color"], alpha=0.23, linewidth=0)
             ax.plot(t, y, label=label, markersize=4, **style)
     ax_p.set(title="(а) PSNR относительно исходной картинки", xlabel="Шаг зашумления t", ylabel="PSNR, дБ",
-             xlim=(0, 1020))
+             xlim=(0, max(t) * 1.02))
     ax_s.set(title="(б) SSIM относительно исходной картинки", xlabel="Шаг зашумления t", ylabel="SSIM",
-             xlim=(0, 1020))
-    ax_p.legend(loc="upper right")
-    fig.suptitle("Качество восстановления в зависимости от шага зашумления (95% ДИ — полоса)", fontweight="bold",
-                 y=1.03)
+             xlim=(0, max(t) * 1.02))
+    handles, labels = ax_p.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.90), ncols=2, fontsize=12)
+    fig.text(0.5, 0.80, "Полупрозрачные полосы показывают 95%-е доверительные интервалы.",
+             ha="center", fontsize=10)
+    fig.suptitle("Качество восстановления в зависимости от шага зашумления", fontweight="bold", y=0.98)
     save_figure(fig, path)
 
 
-def plot_examples(x0_keep, labels_keep, examples, grid_timesteps, path: Path) -> None:
-    """Сетка: строки — картинки, столбцы — оригинал и для каждого t: x_t, за 1 шаг, процесс."""
+def plot_examples(
+    x0_keep: torch.Tensor, labels_keep: torch.Tensor, examples: Examples, grid_timesteps: list[int], path: Path,
+) -> None:
+    """Сетка с оригиналом и парами «зашумлённая картинка — полное восстановление» для каждого t."""
     columns = [x0_keep]
-    col_labels = ["оригинал"]
+    col_labels = ["Оригинал\nt = 0"]
     for t in grid_timesteps:
-        for name, short in [("noisy", "$x_t$"), ("one_step", "1 шаг"), ("full", "процесс")]:
+        for name, short in [("noisy", "Зашумление"), ("full", "Восстановление")]:
             columns.append(examples[t][name])
-            col_labels.append(f"t = {t}\n{short}")
+            col_labels.append(f"{short}\nt = {t}")
     grid = torch.stack(columns, dim=1)
     fig = show_image_grid(grid, row_labels=[CIFAR10_CLASSES_RU[int(c)] for c in labels_keep], col_labels=col_labels,
-                          title="Зашумление до шага t и восстановление: за 1 шаг и полным обратным процессом",
-                          cell_size=0.9)
+                          title="Зашумление и восстановление полным обратным процессом", cell_size=1.2)
     save_figure(fig, path)
 
 
 @torch.no_grad()
-def plot_stochastic(diffusion, model, x0, labels, t, n_samples, seed, amp_dtype, sampling, path: Path) -> None:
-    """Несколько восстановлений одной и той же x_t: обратный процесс случаен, а восстановление за 1 шаг — нет."""
+def plot_stochastic(
+    diffusion: GaussianDiffusion, model: torch.nn.Module, x0: torch.Tensor, labels: torch.Tensor, t: int,
+    n_samples: int, seed: int, amp_dtype: torch.dtype | None, sampling: dict[str, Any], path: Path,
+) -> None:
+    """Показывает, как шум обратного процесса меняет результат для одной и той же x_t."""
     device = x0.device
     x_t = diffusion.q_sample(x0, t, noise=fixed_noise(x0.shape, seed + 3000, device))
-    with autocast(device, amp_dtype):
-        eps = model(x_t, t)
-    one_step = diffusion.predict_x0(x_t, t, eps.float()).clamp(-1, 1)
     out = diffusion.p_sample_loop(model, x_start=x_t.repeat_interleave(n_samples, dim=0), t_start=t,
                                   generator=make_generator(seed + 4000, device), variance=sampling["variance"],
                                   clip_x0=sampling["clip_x0"], autocast_dtype=amp_dtype)
     samples = out.images.reshape(x0.shape[0], n_samples, *x0.shape[1:])
-    grid = torch.cat([x0[:, None], x_t[:, None], one_step[:, None], samples], dim=1).cpu()
-    col_labels = ["оригинал", f"$x_t$, t = {t}", "1 шаг"] + [f"процесс {k + 1}" for k in range(n_samples)]
+    grid = torch.cat([x0[:, None], x_t[:, None], samples], dim=1).cpu()
+    col_labels = ["Оригинал\nt = 0", f"Зашумление\nt = {t}"]
+    col_labels.extend(f"Восстановление {k + 1}\nt = {t}" for k in range(n_samples))
     fig = show_image_grid(grid, row_labels=[CIFAR10_CLASSES_RU[int(c)] for c in labels], col_labels=col_labels,
-                          title=f"Разные восстановления одной и той же зашумлённой картинки (t = {t})", cell_size=0.9)
+                          title="Варианты полного обратного процесса для одной и той же зашумлённой картинки",
+                          cell_size=1.24)
     save_figure(fig, path)
 
 
@@ -243,15 +257,23 @@ def plot_stochastic(diffusion, model, x0, labels, t, n_samples, seed, amp_dtype,
 # Запуск
 # --------------------------------------------------------------------------- #
 def main() -> None:
+    """Пересчитывает эксперимент и при необходимости сравнение с простыми методами."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", default="configs/default.yaml", help="путь к конфигу")
     parser.add_argument("--checkpoint", default=None, help="веса модели вместо experiment2.checkpoint")
+    parser.add_argument("--with-baselines", action="store_true",
+                        help="сравнить также с простыми методами за один прогон")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
     seed = cfg["seed"]
     set_seed(seed)
     ecfg = cfg["experiment2"]
+    grid_keys = ["grid_timesteps", "baseline_grid_timesteps"] if args.with_baselines else ["grid_timesteps"]
+    for key in grid_keys:
+        missing = set(ecfg[key]) - set(ecfg["timesteps"])
+        if missing:
+            raise SystemExit(f"{key} должны входить в timesteps, лишние: {sorted(missing)}")
     paths = cfg["paths"]
     logger = get_logger("exp2", log_file=resolve_path(paths["logs_dir"]) / "exp2_reconstruction.log")
     results_dir = ensure_dir(paths["results_dir"])
@@ -276,17 +298,24 @@ def main() -> None:
     write_csv(error_rows, results_dir / "exp2_noise_error.csv")
     plot_noise_error(error_rows, figures_dir / "exp2_noise_error.png")
     for r in error_rows:
-        logger.info("  t=%4d: MSE шума %.4f, MSE x0 %.4f", r["t"], r["mse_eps"], r["mse_x0"])
+        logger.info("  t=%4d: MSE шума %.4f", r["t"], r["mse_eps"])
 
     logger.info("Часть Б: восстановление %d картинок с шагов %s", ecfg["n_images"], ecfg["timesteps"])
     x0, labels = fixed_examples(splits.test, n=ecfg["n_images"], seed=seed + 5, one_per_class=False)
     x0 = x0.to(device)
     keep = pick_distinct_classes(labels, ecfg["grid_images"])
-    missing = set(ecfg["grid_timesteps"]) - set(ecfg["timesteps"])
-    if missing:
-        raise SystemExit(f"grid_timesteps должны входить в timesteps, лишние: {sorted(missing)}")
-    metrics, examples = reconstruction(diffusion, model, x0, ecfg["timesteps"], batch_size, seed, amp_dtype,
-                                       cfg["sampling"], keep, logger)
+    images_by_step = reconstruction_images(diffusion, model, x0, ecfg["timesteps"], batch_size, seed, amp_dtype,
+                                           cfg["sampling"], logger)
+    if args.with_baselines:
+        from scripts.exp2_baselines import add_baselines, save_comparison
+
+        x_tune, _ = fixed_examples(splits.val, n=ecfg["blur_tune_images"], seed=seed + 6, one_per_class=False)
+        chosen: dict[int, float] = {}
+        images_by_step = add_baselines(images_by_step, diffusion, x_tune.to(device), ecfg["blur_sigmas"], seed, chosen)
+    metrics, examples = measure_images(images_by_step, x0, keep, logger)
+    if args.with_baselines:
+        save_comparison(metrics, examples, chosen, x0[keep].cpu(), labels[keep], len(x_tune),
+                        ecfg["baseline_grid_timesteps"], results_dir, figures_dir)
     rows = reconstruction_rows(metrics, diffusion)
     write_csv(rows, results_dir / "exp2_reconstruction.csv")
     plot_psnr_ssim(rows, figures_dir / "exp2_psnr_ssim.png")
@@ -298,14 +327,17 @@ def main() -> None:
     plot_stochastic(diffusion, model, x0[keep[:k]], labels[keep[:k]], ecfg["stochastic_t"],
                     ecfg["stochastic_samples"], seed, amp_dtype, cfg["sampling"], figures_dir / "exp2_stochastic.png")
 
-    by_t = {str(t): {name: {"psnr": round(r["psnr"], 3), "ssim": round(r["ssim"], 4)}
-                     for name in METHODS for r in rows if r["t"] == t and r["method"] == name}
-            for t in ecfg["timesteps"]}
+    by_t: dict[str, dict[str, dict[str, float]]] = {}
+    for row in rows:
+        by_t.setdefault(str(row["t"]), {})[row["method"]] = {
+            "psnr": round(row["psnr"], 3), "psnr_ci": round(row["psnr_ci"], 3),
+            "ssim": round(row["ssim"], 4), "ssim_ci": round(row["ssim_ci"], 4),
+        }
     save_json({
         "checkpoint": checkpoint.name,
         "n_images": ecfg["n_images"],
         "reconstruction": by_t,
-        "noise_error": {str(r["t"]): {"mse_eps": round(r["mse_eps"], 5), "mse_x0": round(r["mse_x0"], 5)}
+        "noise_error": {str(r["t"]): {"mse_eps": round(r["mse_eps"], 5), "mse_eps_ci": round(r["mse_eps_ci"], 5)}
                         for r in error_rows},
     }, results_dir / "exp2_summary.json")
     logger.info("Готово. Рисунки: %s, таблицы: %s", figures_dir, results_dir)
