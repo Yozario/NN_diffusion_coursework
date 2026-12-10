@@ -1,0 +1,20 @@
+{
+  "train_counts": {
+    "airplane": 4500,
+    "automobile": 4500,
+    "bird": 4500,
+    "cat": 4500,
+    "deer": 4500,
+    "dog": 4500,
+    "frog": 4500,
+    "horse": 4500,
+    "ship": 4500,
+    "truck": 4500
+  },
+  "n_test": 10000,
+  "head_accuracy": 0.9464,
+  "centroid_accuracy": 0.9465,
+  "agreement": 0.9959,
+  "classifier": "checkpoints/classifier_resnet18.pt",
+  "classifier_sha256": "325ea33f7b64d1537736e127a36d45b623e621273ab7b19aeff347d7fe8ff93e"
+}

@@ -95,3 +95,22 @@ experiment3:
   nn_neighbors: 5
   trajectory_samples: 4
   trajectory_steps: [1000, 900, 800, 700, 600, 500, 400, 300, 200, 100, 50, 0]
+
+# Классификатор для эксперимента 4.
+classifier:
+  checkpoint: checkpoints/classifier_resnet18.pt
+  batch_size: 128
+  num_workers: 2
+  epochs: 60
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 5.0e-4
+  crop_padding: 4
+
+experiment4:
+  checkpoint: checkpoints/ema_final.pt
+  n_samples: 320
+  batch_size: 16
+  record_every: 10
+  min_stable_steps: 50
+  bootstrap_repeats: 2000

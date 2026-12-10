@@ -1,0 +1,9 @@
+sample,view,t_star,stable,final_centroid,head_class,head_softmax
+0,x_t,18,0,cat,cat,0.9922635555267334
+1,x_t,12,0,ship,ship,0.5529659986495972
+2,x_t,33,0,horse,horse,0.9999240636825562
+3,x_t,49,0,deer,deer,0.9998462200164795
+0,x0_pred,31,0,cat,cat,0.9922635555267334
+1,x0_pred,11,0,ship,ship,0.5529659986495972
+2,x0_pred,524,1,horse,horse,0.9999240636825562
+3,x0_pred,69,1,deer,deer,0.9998462200164795

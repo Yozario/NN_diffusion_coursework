@@ -1,0 +1,10 @@
+t,stage,n,head_correct,centroid_correct,head_accuracy,centroid_accuracy
+0,clean,50,47,47,0.94,0.94
+50,noisy,50,20,21,0.4,0.42
+50,restored,50,47,47,0.94,0.94
+200,noisy,50,5,5,0.1,0.1
+200,restored,50,36,37,0.72,0.74
+500,noisy,50,5,5,0.1,0.1
+500,restored,50,17,17,0.34,0.34
+700,noisy,50,7,7,0.14,0.14
+700,restored,50,5,7,0.1,0.14
